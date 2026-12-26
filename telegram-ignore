@@ -1,0 +1,121 @@
+#!/usr/bin/python3 -B
+"""Launch the official Telegram binary without modifying it or its updater."""
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+HOME = Path.home()
+TELEGRAM = HOME / '.local/opt/Telegram/Telegram'
+CACHE = HOME / '.cache/telegram-ignore'
+CONFIG = HOME / '.config/telegram-ignore/config.json'
+
+
+def warn(text):
+    print('Telegram Ignore:', text, file=sys.stderr)
+    try:
+        subprocess.run(['notify-send', 'Telegram Ignore', text], timeout=4, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def configured_names():
+    config = json.loads(CONFIG.read_text())
+    if not isinstance(config, dict) or type(config.get('enabled')) is not bool:
+        raise ValueError('ожидается параметр enabled: true или false')
+    if not config['enabled']:
+        return []
+    names = config.get('ignore')
+    if not isinstance(names, list) or len(names) > 128:
+        raise ValueError('ignore должен быть списком до 128 имён')
+    if not all(isinstance(s, str) and re.fullmatch(r'@?[a-zA-Z0-9_]{1,32}', s) for s in names):
+        raise ValueError('в ignore допустимы только username, с @ или без него')
+    return sorted({s.lstrip('@').lower() for s in names})
+
+
+def running():
+    for exe in Path('/proc').glob('[0-9]*/exe'):
+        try:
+            if str(exe.readlink()).removesuffix(' (deleted)') == str(TELEGRAM):
+                maps = (exe.parent / 'maps').read_text(errors='replace')
+                return (exe.parent.name, str(CACHE / 'filter-') in maps)
+        except OSError:
+            continue
+    return None
+
+
+def prepare(force):
+    # Delayed imports: the normal launcher still works if pyelftools is absent.
+    sys.path.insert(0, str(ROOT))
+    import layout
+    with TELEGRAM.open('rb') as binary:
+        note = layout.build_note(layout.ELFFile(binary)).hex()
+    digest = hashlib.sha256()
+    for file in ('ignore.c', 'verify.c', 'layout.py', 'telegram-ignore'):
+        digest.update((ROOT / file).read_bytes())
+    CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    module = CACHE / f'filter-{note[-40:]}-{digest.hexdigest()[:16]}.so'
+    if module.is_file() and not force:
+        return module
+    with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
+        work = Path(tmp)
+        layout.generate(TELEGRAM, note, work / 'layout.h')
+        for name in ('ignore', 'verify'):
+            subprocess.run(['cc', '-shared', '-fPIC', '-O2', '-fcf-protection=branch', '-Wall',
+                            '-Wextra', '-Werror', '-Wl,-z,now,-z,relro', '-I', work, ROOT / f'{name}.c',
+                            '-ldl', '-o', work / f'{name}.so'], check=True, timeout=30)
+        # No HOME, network, display, session bus or Telegram profile from the host.
+        result = subprocess.run([
+            'bwrap', '--unshare-all', '--die-with-parent', '--ro-bind', '/usr', '/usr',
+            '--symlink', 'usr/lib64', '/lib64', '--symlink', 'usr/lib', '/lib',
+            '--symlink', 'usr/bin', '/bin', '--proc', '/proc', '--dev', '/dev',
+            '--ro-bind', TELEGRAM, '/Telegram', '--tmpfs', '/tmp', '--chdir', '/tmp',
+            '--clearenv', '--setenv', 'PATH', '/usr/bin', '--setenv', 'HOME', '/tmp',
+            '--ro-bind', work / 'ignore.so', '/ignore.so', '--ro-bind', work / 'verify.so', '/verify.so',
+            '--setenv', 'TG_IGNORE_NAMES', 'demo_user,other_target',
+            '--setenv', 'LD_PRELOAD', '/verify.so:/ignore.so', '/Telegram',
+        ], check=True, timeout=12, stdout=subprocess.PIPE, text=True)
+        if not result.stdout.startswith('OK: 11 '):
+            raise RuntimeError('не пройдена проверка разметки')
+        print(result.stdout.strip(), flush=True)
+        (work / 'ignore.so').replace(module)
+    return module
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ['--status']:
+        state = running()
+        print('Telegram не запущен' if not state else
+              f'PID {state[0]}: модуль ' + ('загружен' if state[1] else 'не загружен'))
+        print('Имен в конфигурации:', len(configured_names()))
+        return
+    if args == ['--check']:
+        if CONFIG.exists():
+            print('Имен в конфигурации:', len(configured_names()), flush=True)
+        print(prepare(True))
+        return
+    env = os.environ.copy()
+    try:
+        names = configured_names()
+        state = running()
+        if state:
+            if bool(names) != state[1]:
+                warn('Telegram уже запущен. Для смены режима полностью выйди из него через трей и снова открой Telegram Ignore.')
+        elif names:
+            if env.get('LD_PRELOAD'):
+                raise RuntimeError('уже задан LD_PRELOAD')
+            module = prepare(False)
+            env.update(LD_PRELOAD=str(module), TG_IGNORE_NAMES=','.join(names))
+    except Exception as exc:
+        warn(f'Запуск без фильтра: {str(exc)[:180]}')
+    os.execve(TELEGRAM, [str(TELEGRAM), *args], env)
+
+
+if __name__ == '__main__':
+    main()
